@@ -130,6 +130,8 @@ private Q_SLOTS:
  * Perform a batch extraction of an existing archive.
  * Internally it runs a LoadJob before the actual extraction,
  * to figure out properties such as the subfolder name.
+ * An archive that has to be decompressed to be listed is not loaded first. It is
+ * extracted to a hidden folder in the destination, whose content is then moved in place.
  */
 class KERFUFFLE_EXPORT BatchExtractJob : public Job
 {
@@ -145,9 +147,8 @@ protected:
     bool doKill() override;
 
 private Q_SLOTS:
-    void slotLoadingProgress(double progress);
-    void slotExtractProgress(double progress);
     void slotLoadingFinished(KJob *job);
+    void slotExtractionFinished();
 
 private:
     /**
@@ -159,6 +160,10 @@ private:
     };
 
     void setupDestination();
+    void startExtraction(const QString &destination);
+    void extractWithoutLoading();
+    void moveStagedEntries();
+    bool moveStagedEntry(const QFileInfo &entry);
 
     Step m_step = Loading;
     ExtractJob *m_extractJob = nullptr;
@@ -166,7 +171,8 @@ private:
     QString m_destination;
     bool m_autoSubfolder;
     bool m_preservePaths;
-    unsigned long m_lastPercentage = 0;
+    // Where the archive is extracted while its top level entries are not known yet.
+    QString m_stagingDir;
 };
 
 /**
@@ -198,6 +204,8 @@ protected:
     bool doKill() override;
 
 private:
+    void startAddJob();
+
     QPointer<AddJob> m_addJob;
     QList<Archive::Entry *> m_entries;
     CompressionOptions m_options;
@@ -307,10 +315,15 @@ public:
 public Q_SLOTS:
     void doWork() override;
 
+protected:
+    bool doKill() override;
+
 protected Q_SLOTS:
     void onFinished(bool result) override;
 
 private:
+    void restoreWorkingDir();
+
     QString m_oldWorkingDir;
     const QList<Archive::Entry *> m_entries;
     const Archive::Entry *m_destination;

@@ -292,6 +292,11 @@ bool ReadOnlyArchiveInterface::hasBatchExtractionProgress() const
     return false;
 }
 
+bool ReadOnlyArchiveInterface::listingReadsAllData()
+{
+    return false;
+}
+
 bool ReadOnlyArchiveInterface::isLocked() const
 {
     return false;

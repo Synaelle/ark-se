@@ -17,9 +17,14 @@
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
+#include <QUuid>
 
 #include <KFileUtils>
 #include <KLocalizedString>
+
+#ifdef Q_OS_LINUX
+#include <sched.h>
+#endif
 
 namespace Kerfuffle
 {
@@ -42,6 +47,13 @@ private:
 
 void Job::Private::run()
 {
+#ifdef Q_OS_LINUX
+    // Gives this thread a current directory of its own. Plugins extract relative to it, so a job
+    // that is still stopping would write to the wrong folder as soon as another job changes it.
+    if (unshare(CLONE_FS) != 0) {
+        qCWarning(ARK_LOG) << "Failed to separate the current directory of the job:" << qPrintable(qt_error_string());
+    }
+#endif
     q->doWork();
 }
 
@@ -356,13 +368,15 @@ BatchExtractJob::BatchExtractJob(LoadJob *loadJob, const QString &destination, b
 
 void BatchExtractJob::doWork()
 {
-    connect(m_loadJob, &KJob::result, this, &BatchExtractJob::slotLoadingFinished);
     connect(archiveInterface(), &ReadOnlyArchiveInterface::cancelled, this, &BatchExtractJob::onCancelled);
 
-    if (archiveInterface()->hasBatchExtractionProgress()) {
-        // progress() will be actually emitted by the LoadJob, but the archiveInterface() is the same.
-        connect(archiveInterface(), &ReadOnlyArchiveInterface::progress, this, &BatchExtractJob::slotLoadingProgress);
+    if (archiveInterface()->listingReadsAllData()) {
+        // This may run in a thread that ends right away, and the ExtractJob must not belong to it.
+        QMetaObject::invokeMethod(this, &BatchExtractJob::extractWithoutLoading, Qt::QueuedConnection);
+        return;
     }
+
+    connect(m_loadJob, &KJob::result, this, &BatchExtractJob::slotLoadingFinished);
 
     // Forward LoadJob's signals.
     connect(m_loadJob, &Kerfuffle::Job::newEntry, this, &BatchExtractJob::newEntry);
@@ -376,20 +390,14 @@ bool BatchExtractJob::doKill()
         return m_loadJob->kill();
     }
 
+    if (!m_stagingDir.isEmpty()) {
+        // The job may still be writing for a moment, it is gone only once its thread has ended.
+        connect(m_extractJob, &QObject::destroyed, [stagingDir = m_stagingDir]() {
+            QDir(stagingDir).removeRecursively();
+        });
+    }
+
     return m_extractJob->kill();
-}
-
-void BatchExtractJob::slotLoadingProgress(double progress)
-{
-    // Progress from LoadJob counts only for 50% of the BatchExtractJob's duration.
-    m_lastPercentage = static_cast<unsigned long>(50.0 * progress);
-    setPercent(m_lastPercentage);
-}
-
-void BatchExtractJob::slotExtractProgress(double progress)
-{
-    // The 2nd 50% of the BatchExtractJob's duration comes from the ExtractJob.
-    setPercent(m_lastPercentage + static_cast<unsigned long>(50.0 * progress));
 }
 
 void BatchExtractJob::slotLoadingFinished(KJob *job)
@@ -414,24 +422,131 @@ void BatchExtractJob::slotLoadingFinished(KJob *job)
     // Now we can start extraction.
     setupDestination();
 
+    startExtraction(m_destination);
+}
+
+void BatchExtractJob::startExtraction(const QString &destination)
+{
     Kerfuffle::ExtractionOptions options;
     options.setPreservePaths(m_preservePaths);
 
-    m_extractJob = archive()->extractFiles({}, m_destination, options);
+    m_extractJob = archive()->extractFiles({}, destination, options);
     if (m_extractJob) {
-        connect(m_extractJob, &KJob::result, this, &BatchExtractJob::emitResult);
+        connect(m_extractJob, &KJob::result, this, &BatchExtractJob::slotExtractionFinished);
         connect(m_extractJob, &Kerfuffle::Job::userQuery, this, &BatchExtractJob::userQuery);
         connect(archiveInterface(), &ReadOnlyArchiveInterface::error, this, &BatchExtractJob::onError);
         if (archiveInterface()->hasBatchExtractionProgress()) {
-            // The LoadJob is done, change slot and start setting the percentage from m_lastPercentage on.
-            disconnect(archiveInterface(), &ReadOnlyArchiveInterface::progress, this, &BatchExtractJob::slotLoadingProgress);
-            connect(archiveInterface(), &ReadOnlyArchiveInterface::progress, this, &BatchExtractJob::slotExtractProgress);
+            connect(archiveInterface(), &ReadOnlyArchiveInterface::progress, this, &BatchExtractJob::onProgress);
         }
         m_step = Extracting;
         m_extractJob->start();
     } else {
         emitResult();
     }
+}
+
+void BatchExtractJob::extractWithoutLoading()
+{
+    // The LoadJob will not run, so nothing else would delete it.
+    m_loadJob->deleteLater();
+    m_loadJob = nullptr;
+    m_step = Extracting;
+
+    if (!m_autoSubfolder) {
+        startExtraction(m_destination);
+        return;
+    }
+
+    const QString stagingName = QStringLiteral(".ark-%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+    if (!QDir(m_destination).mkdir(stagingName)) {
+        onError(xi18n("Could not write to destination <filename>%1</filename>.<nl/>Check whether you have sufficient permissions.", m_destination),
+                QString(),
+                Kerfuffle::DestinationNotWritableError);
+        onFinished(false);
+        return;
+    }
+
+    m_stagingDir = m_destination + QLatin1Char('/') + stagingName;
+    startExtraction(m_stagingDir);
+}
+
+void BatchExtractJob::slotExtractionFinished()
+{
+    if (!m_stagingDir.isEmpty()) {
+        // What a damaged archive still gave is kept, like when it is loaded first.
+        if (error() != KJob::KilledJobError) {
+            moveStagedEntries();
+        }
+        if (error() == KJob::KilledJobError) {
+            QDir(m_stagingDir).removeRecursively();
+        }
+    }
+
+    emitResult();
+}
+
+void BatchExtractJob::moveStagedEntries()
+{
+    const QFileInfoList entries = QDir(m_stagingDir).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+    const bool isSingleEntry = entries.size() == 1;
+    const bool isSingleFolder = isSingleEntry && entries.first().isDir() && !entries.first().isSymLink();
+
+    if (isSingleFolder || entries.size() > 1) {
+        archive()->setProperty("isSingleFolder", isSingleFolder);
+        archive()->setProperty("subfolderName", isSingleFolder ? entries.first().fileName() : archive()->completeBaseName());
+        setupDestination();
+    }
+
+    for (const QFileInfo &entry : entries) {
+        if (!moveStagedEntry(entry)) {
+            return;
+        }
+    }
+
+    QDir().rmdir(m_stagingDir);
+}
+
+bool BatchExtractJob::moveStagedEntry(const QFileInfo &entry)
+{
+    QString target = m_destination + QLatin1Char('/') + entry.fileName();
+
+    // Only a single file can already exist, folders were given a free name.
+    while (QFileInfo::exists(target)) {
+        Kerfuffle::OverwriteQuery query(target);
+        query.execute();
+
+        if (query.responseCancelled()) {
+            onCancelled();
+            return false;
+        } else if (query.responseSkip() || query.responseAutoSkip()) {
+            return QFile::remove(entry.filePath());
+        } else if (query.responseRename()) {
+            target = m_destination + QLatin1Char('/') + QFileInfo(query.newFilename()).fileName();
+        } else {
+            QFile::remove(target);
+            break;
+        }
+    }
+
+    // Moving a folder to another parent needs write access to the folder itself.
+    const bool isReadOnlyFolder = entry.isDir() && !entry.isSymLink() && !entry.isWritable();
+    if (isReadOnlyFolder) {
+        QFile::setPermissions(entry.filePath(), entry.permissions() | QFileDevice::WriteOwner);
+    }
+    const bool moved = QDir().rename(entry.filePath(), target);
+    if (isReadOnlyFolder) {
+        QFile::setPermissions(moved ? target : entry.filePath(), entry.permissions());
+    }
+
+    if (!moved) {
+        onError(i18ncp("@info",
+                       "Could not move the extracted file to the destination directory.",
+                       "Could not move the extracted files to the destination directory.",
+                       1),
+                QString(),
+                KJob::UserDefinedError);
+    }
+    return moved;
 }
 
 void BatchExtractJob::setupDestination()
@@ -495,12 +610,23 @@ void CreateJob::setMultiVolume(bool isMultiVolume)
 
 void CreateJob::doWork()
 {
+    // This may run in a thread that ends right away. An AddJob made there would belong to it
+    // and never hear of an error.
+    QMetaObject::invokeMethod(this, &CreateJob::startAddJob, Qt::QueuedConnection);
+}
+
+void CreateJob::startAddJob()
+{
     connect(archiveInterface(), &ReadOnlyArchiveInterface::progress, this, &CreateJob::onProgress);
 
     m_addJob = archive()->addFiles(m_entries, nullptr, m_options);
 
     if (m_addJob) {
-        connect(m_addJob, &KJob::result, this, &CreateJob::emitResult);
+        connect(m_addJob, &KJob::result, this, [this](KJob *job) {
+            setError(job->error());
+            setErrorText(job->errorText());
+            emitResult();
+        });
         // Forward description signal from AddJob, we need to change the first
         // argument ('this' needs to be a CreateJob).
         connect(m_addJob,
@@ -782,11 +908,23 @@ void AddJob::doWork()
     }
 }
 
-void AddJob::onFinished(bool result)
+void AddJob::restoreWorkingDir()
 {
     if (!m_oldWorkingDir.isEmpty()) {
         QDir::setCurrent(m_oldWorkingDir);
     }
+}
+
+bool AddJob::doKill()
+{
+    const bool killed = Job::doKill();
+    restoreWorkingDir();
+    return killed;
+}
+
+void AddJob::onFinished(bool result)
+{
+    restoreWorkingDir();
 
     Job::onFinished(result);
 }

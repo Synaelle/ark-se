@@ -158,6 +158,12 @@ public:
     virtual bool hasBatchExtractionProgress() const;
 
     /**
+     * @return Whether list() has to decompress the whole archive, like for a compressed tar.
+     * A BatchExtractJob then extracts such an archive right away instead of reading it twice.
+     */
+    virtual bool listingReadsAllData();
+
+    /**
      * @return Whether the archive is locked (RAR feature).
      */
     virtual bool isLocked() const;
