@@ -73,7 +73,7 @@ int main(int argc, char **argv)
     KLocalizedString::setApplicationDomain(QByteArrayLiteral("ark"));
 
     KAboutData aboutData(QStringLiteral("ark"),
-                         i18n("Ark"),
+                         QStringLiteral("Ark SE"),
                          QStringLiteral(ARK_VERSION_STRING),
                          i18n("KDE Archiving tool"),
                          KAboutLicense::GPL,

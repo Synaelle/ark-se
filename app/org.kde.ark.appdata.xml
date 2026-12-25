@@ -8,62 +8,7 @@
     <name translate="no">KDE</name>
     <url>https://kde.org</url>
   </developer>
-  <name>Ark</name>
-  <name xml:lang="ar">آرك</name>
-  <name xml:lang="ast">Ark</name>
-  <name xml:lang="az">Ark</name>
-  <name xml:lang="be">Ark</name>
-  <name xml:lang="bg">Ark</name>
-  <name xml:lang="bs">Ark</name>
-  <name xml:lang="ca">Ark</name>
-  <name xml:lang="ca-valencia">Ark</name>
-  <name xml:lang="cs">Ark</name>
-  <name xml:lang="da">Ark</name>
-  <name xml:lang="de">Ark</name>
-  <name xml:lang="el">Ark</name>
-  <name xml:lang="en-GB">Ark</name>
-  <name xml:lang="eo">Ark</name>
-  <name xml:lang="es">Ark</name>
-  <name xml:lang="et">Ark</name>
-  <name xml:lang="eu">Ark</name>
-  <name xml:lang="fi">Ark</name>
-  <name xml:lang="fr">Ark</name>
-  <name xml:lang="gl">Ark</name>
-  <name xml:lang="he">Ark</name>
-  <name xml:lang="hu">Ark</name>
-  <name xml:lang="ia">Ark</name>
-  <name xml:lang="id">Ark</name>
-  <name xml:lang="ie">Ark</name>
-  <name xml:lang="is">Ark</name>
-  <name xml:lang="it">Ark</name>
-  <name xml:lang="ja">Ark</name>
-  <name xml:lang="ka">Ark</name>
-  <name xml:lang="ko">Ark</name>
-  <name xml:lang="lt">Ark</name>
-  <name xml:lang="lv">Ark</name>
-  <name xml:lang="nb">Ark</name>
-  <name xml:lang="nds">Ark</name>
-  <name xml:lang="nl">Ark</name>
-  <name xml:lang="nn">Ark</name>
-  <name xml:lang="pa">ਆਕ</name>
-  <name xml:lang="pl">Ark</name>
-  <name xml:lang="pt">Ark</name>
-  <name xml:lang="pt-BR">Ark</name>
-  <name xml:lang="ro">Ark</name>
-  <name xml:lang="ru">Ark</name>
-  <name xml:lang="sa">अर्क</name>
-  <name xml:lang="sk">Ark</name>
-  <name xml:lang="sl">Ark</name>
-  <name xml:lang="sr">Арк</name>
-  <name xml:lang="sr-Latn">Ark</name>
-  <name xml:lang="sr-ijekavian">Арк</name>
-  <name xml:lang="sr-ijekavianlatin">Ark</name>
-  <name xml:lang="sv">Ark</name>
-  <name xml:lang="ta">ஆர்க்</name>
-  <name xml:lang="tr">Ark</name>
-  <name xml:lang="uk">Ark</name>
-  <name xml:lang="zh-CN">Ark 压缩文件管理工具</name>
-  <name xml:lang="zh-TW">Ark</name>
+  <name>Ark SE</name>
   <summary>Archiving Tool</summary>
   <summary xml:lang="ar">أداة أرشفة</summary>
   <summary xml:lang="ast">Ferramienta d'archivación</summary>
