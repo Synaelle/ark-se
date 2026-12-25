@@ -18,6 +18,7 @@ Doxyfile
 Makefile
 avail
 random_seed
+.atelier/
 /build*/
 CMakeLists.txt.user*
 *.unc-backup*
