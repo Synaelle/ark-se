@@ -24,6 +24,7 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QMimeDatabase>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
@@ -729,6 +730,7 @@ void CliInterface::readStdout(bool handleAll)
 
     QByteArray dd = m_process->readAllStandardOutput();
     m_stdOutData += dd;
+    filterOutput(m_stdOutData);
 
     QList<QByteArray> lines = m_stdOutData.split('\n');
 
@@ -805,7 +807,8 @@ bool CliInterface::handleLine(const QString &line)
         // read the percentage
         int pos = line.indexOf(QLatin1Char('%'));
         if (pos > 1) {
-            const int percentage = QStringView(line).mid(pos - 2, 2).toInt();
+            // three characters, or the last "100%" would read as 0
+            const int percentage = QStringView(line).mid(qMax(0, pos - 3), qMin(3, pos)).trimmed().toInt();
             Q_EMIT progress(float(percentage) / 100);
             return true;
         }
@@ -995,6 +998,8 @@ bool CliInterface::doKill()
 {
     if (m_process) {
         killProcess(false);
+        // finished() is not emitted, so nothing else would leave the extraction folder
+        cleanUpExtracting();
         return true;
     }
 
@@ -1087,6 +1092,27 @@ void CliInterface::onEntry(Archive::Entry *archiveEntry)
             // In case summed compressed size exceeds archive size on disk.
             Q_EMIT progress(1);
         }
+    }
+}
+
+void CliInterface::filterOutput(QByteArray &data)
+{
+    Q_UNUSED(data);
+}
+
+void CliInterface::emitLastPercentage(const QByteArray &data)
+{
+    // the archivers redraw the percentage in place, so it always follows a backspace;
+    // a percent sign in a file name does not
+    static const QRegularExpression rxPercentage(QStringLiteral("\\x08 *(\\d{1,3})%"));
+
+    QRegularExpressionMatch lastMatch;
+    auto matches = rxPercentage.globalMatch(QString::fromLatin1(data));
+    while (matches.hasNext()) {
+        lastMatch = matches.next();
+    }
+    if (lastMatch.hasMatch()) {
+        Q_EMIT progress(qMin(lastMatch.capturedView(1).toInt(), 100) / 100.0);
     }
 }
 

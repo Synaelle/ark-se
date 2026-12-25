@@ -53,6 +53,13 @@ void CliPlugin::resetParsing()
     m_numberOfVolumes = 0;
 }
 
+void CliPlugin::filterOutput(QByteArray &data)
+{
+    if (m_operationMode == Extract || m_operationMode == Add || m_operationMode == Test) {
+        emitLastPercentage(data);
+    }
+}
+
 void CliPlugin::setupCliProperties()
 {
     qCDebug(ARK_LOG) << "Setting up parameters...";

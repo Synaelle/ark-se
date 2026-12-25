@@ -71,14 +71,17 @@ void CliPlugin::setupCliProperties()
     if (m_binaryVariant == P7zip) {
         addSwitch << QStringLiteral("-l");
     }
+    // 7z hides the progress when its output is not a terminal, -bsp1 brings it back
+    const QString progressSwitch = QStringLiteral("-bsp1");
+    addSwitch << progressSwitch;
     m_cliProps->setProperty("addSwitch", addSwitch);
 
     m_cliProps->setProperty("deleteProgram", QStringLiteral("7z"));
     m_cliProps->setProperty("deleteSwitch", QStringLiteral("d"));
 
     m_cliProps->setProperty("extractProgram", QStringLiteral("7z"));
-    m_cliProps->setProperty("extractSwitch", QStringList{QStringLiteral("x")});
-    m_cliProps->setProperty("extractSwitchNoPreserve", QStringList{QStringLiteral("e")});
+    m_cliProps->setProperty("extractSwitch", QStringList{QStringLiteral("x"), progressSwitch});
+    m_cliProps->setProperty("extractSwitchNoPreserve", QStringList{QStringLiteral("e"), progressSwitch});
 
     m_cliProps->setProperty("listProgram", QStringLiteral("7z"));
     m_cliProps->setProperty("listSwitch", QStringList{QStringLiteral("l"), QStringLiteral("-slt")});
@@ -87,7 +90,7 @@ void CliPlugin::setupCliProperties()
     m_cliProps->setProperty("moveSwitch", QStringLiteral("rn"));
 
     m_cliProps->setProperty("testProgram", QStringLiteral("7z"));
-    m_cliProps->setProperty("testSwitch", QStringLiteral("t"));
+    m_cliProps->setProperty("testSwitch", QStringList{QStringLiteral("t"), progressSwitch});
 
     m_cliProps->setProperty("passwordSwitch", QStringList{QStringLiteral("-p$Password")});
     m_cliProps->setProperty("passwordSwitchHeaderEnc", QStringList{QStringLiteral("-p$Password"), QStringLiteral("-mhe=on")});
@@ -244,8 +247,12 @@ bool CliPlugin::readListLine(const QString &line)
             }
 
         } else if (line.startsWith(QLatin1String("Modified = "))) {
-            const QString dateFormat = QStringLiteral("yyyy-MM-dd hh:mm:ss");
-            m_currentArchiveEntry->setProperty("timestamp", QDateTime::fromString(line.mid(11).trimmed().first(dateFormat.length()), dateFormat));
+            // yyyy-MM-dd hh:mm:ss, read in two parts: QDateTime::fromString() with a format looks up
+            // the time zone again for each entry, which alone took a second for 45000 of them
+            const QStringView modified = QStringView(line).mid(11).trimmed();
+            m_currentArchiveEntry->setProperty(
+                "timestamp",
+                QDateTime(QDate::fromString(modified.left(10), Qt::ISODate), QTime::fromString(modified.mid(11, 8), Qt::ISODate)));
 
         } else if (line.startsWith(QLatin1String("Folder = "))) {
             const QString isDirectoryStr = line.mid(9).trimmed();
@@ -351,6 +358,37 @@ void CliPlugin::handleMethods(const QStringList &methods)
             Q_EMIT compressionMethodFound(method);
         }
     }
+}
+
+void CliPlugin::filterOutput(QByteArray &data)
+{
+    emitLastPercentage(data);
+
+    // 7z erases the progress with backspaces before it prints anything else on that line,
+    // so what stands before a backspace is no longer part of the output
+    if (!data.contains('\b')) {
+        return;
+    }
+
+    QByteArray visible;
+    visible.reserve(data.size());
+    qsizetype lineStart = 0;
+    for (const char c : std::as_const(data)) {
+        if (c == '\b') {
+            visible.truncate(lineStart);
+            continue;
+        }
+        visible.append(c);
+        if (c == '\n') {
+            lineStart = visible.size();
+        }
+    }
+    data = visible;
+}
+
+bool CliPlugin::hasBatchExtractionProgress() const
+{
+    return true;
 }
 
 bool CliPlugin::isPasswordPrompt(const QString &line)

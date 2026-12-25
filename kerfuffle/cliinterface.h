@@ -98,6 +98,18 @@ protected:
     virtual bool handleLine(const QString &line);
 
     /**
+     * Called with all the output not handled yet, before it is split into lines.
+     * Plugins whose program redraws its progress in place read it here, and may
+     * remove it from @p data.
+     */
+    virtual void filterOutput(QByteArray &data);
+
+    /**
+     * Emits progress() for the last percentage drawn in @p data, if there is one.
+     */
+    void emitLastPercentage(const QByteArray &data);
+
+    /**
      * Run @p programName with the given @p arguments.
      *
      * @param programName The program that will be run (not the whole path).

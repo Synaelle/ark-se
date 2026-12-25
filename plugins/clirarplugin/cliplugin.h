@@ -32,6 +32,9 @@ public:
     bool isFileExistsFileName(const QString &line) override;
     bool isLocked() const override;
 
+protected:
+    void filterOutput(QByteArray &data) override;
+
 private:
     enum ParseState {
         ParseStateTitle = 0,

@@ -276,18 +276,26 @@ void Cli7zTest::testAddArgs_data()
     QTest::newRow("unencrypted") << QStringLiteral("/tmp/foo.7z") << QString() << false << 5 << QStringLiteral("LZMA2") << 0UL
                                  << QStringList{
                                         QStringLiteral("a"),
+                                        QStringLiteral("-bsp1"),
                                         QStringLiteral("-mx=5"),
                                         QStringLiteral("-m0=LZMA2"),
                                         QStringLiteral("/tmp/foo.7z"),
                                     };
 
-    QTest::newRow("encrypted")
-        << QStringLiteral("/tmp/foo.7z") << QStringLiteral("1234") << false << 5 << QStringLiteral("LZMA2") << 0UL
-        << QStringList{QStringLiteral("a"), QStringLiteral("-p1234"), QStringLiteral("-mx=5"), QStringLiteral("-m0=LZMA2"), QStringLiteral("/tmp/foo.7z")};
+    QTest::newRow("encrypted") << QStringLiteral("/tmp/foo.7z") << QStringLiteral("1234") << false << 5 << QStringLiteral("LZMA2") << 0UL
+                               << QStringList{
+                                      QStringLiteral("a"),
+                                      QStringLiteral("-bsp1"),
+                                      QStringLiteral("-p1234"),
+                                      QStringLiteral("-mx=5"),
+                                      QStringLiteral("-m0=LZMA2"),
+                                      QStringLiteral("/tmp/foo.7z"),
+                                  };
 
     QTest::newRow("header-encrypted") << QStringLiteral("/tmp/foo.7z") << QStringLiteral("1234") << true << 5 << QStringLiteral("LZMA2") << 0UL
                                       << QStringList{
                                              QStringLiteral("a"),
+                                             QStringLiteral("-bsp1"),
                                              QStringLiteral("-p1234"),
                                              QStringLiteral("-mhe=on"),
                                              QStringLiteral("-mx=5"),
@@ -298,6 +306,7 @@ void Cli7zTest::testAddArgs_data()
     QTest::newRow("multi-volume") << QStringLiteral("/tmp/foo.7z") << QString() << false << 5 << QStringLiteral("LZMA2") << 2500UL
                                   << QStringList{
                                          QStringLiteral("a"),
+                                         QStringLiteral("-bsp1"),
                                          QStringLiteral("-mx=5"),
                                          QStringLiteral("-m0=LZMA2"),
                                          QStringLiteral("-v2500k"),
@@ -307,6 +316,7 @@ void Cli7zTest::testAddArgs_data()
     QTest::newRow("comp-method-bzip2") << QStringLiteral("/tmp/foo.7z") << QString() << false << 5 << QStringLiteral("BZip2") << 0UL
                                        << QStringList{
                                               QStringLiteral("a"),
+                                              QStringLiteral("-bsp1"),
                                               QStringLiteral("-mx=5"),
                                               QStringLiteral("-m0=BZip2"),
                                               QStringLiteral("/tmp/foo.7z"),
@@ -357,6 +367,7 @@ void Cli7zTest::testExtractArgs_data()
                                                << true << QStringLiteral("1234")
                                                << QStringList{
                                                       QStringLiteral("x"),
+                                                      QStringLiteral("-bsp1"),
                                                       QStringLiteral("-p1234"),
                                                       QStringLiteral("/tmp/foo.7z"),
                                                       QStringLiteral("--"),
@@ -372,6 +383,7 @@ void Cli7zTest::testExtractArgs_data()
                                                  << true << QString()
                                                  << QStringList{
                                                         QStringLiteral("x"),
+                                                        QStringLiteral("-bsp1"),
                                                         QStringLiteral("/tmp/foo.7z"),
                                                         QStringLiteral("--"),
                                                         QStringLiteral("aDir/textfile2.txt"),
@@ -386,6 +398,7 @@ void Cli7zTest::testExtractArgs_data()
                                               << false << QStringLiteral("1234")
                                               << QStringList{
                                                      QStringLiteral("e"),
+                                                     QStringLiteral("-bsp1"),
                                                      QStringLiteral("-p1234"),
                                                      QStringLiteral("/tmp/foo.7z"),
                                                      QStringLiteral("--"),
@@ -401,6 +414,7 @@ void Cli7zTest::testExtractArgs_data()
                                                 << false << QString()
                                                 << QStringList{
                                                        QStringLiteral("e"),
+                                                       QStringLiteral("-bsp1"),
                                                        QStringLiteral("/tmp/foo.7z"),
                                                        QStringLiteral("--"),
                                                        QStringLiteral("aDir/textfile2.txt"),

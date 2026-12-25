@@ -20,6 +20,7 @@ public:
     ~CliPlugin() override;
 
     void resetParsing() override;
+    bool hasBatchExtractionProgress() const override;
     bool readListLine(const QString &line) override;
     bool readExtractLine(const QString &line) override;
     bool readDeleteLine(const QString &line) override;
@@ -29,6 +30,9 @@ public:
     bool isDiskFullMsg(const QString &line) override;
     bool isFileExistsMsg(const QString &line) override;
     bool isFileExistsFileName(const QString &line) override;
+
+protected:
+    void filterOutput(QByteArray &data) override;
 
 private:
     enum ArchiveType {
