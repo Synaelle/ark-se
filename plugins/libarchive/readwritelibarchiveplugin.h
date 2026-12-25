@@ -10,9 +10,12 @@
 #define READWRITELIBARCHIVEPLUGIN_H
 
 #include "libarchiveplugin.h"
+#include "paralleldeflate.h"
 
 #include <QSaveFile>
 #include <QStringList>
+
+#include <memory>
 
 using namespace Kerfuffle;
 
@@ -37,7 +40,11 @@ protected:
     bool initializeWriter(const bool creatingNewFile = false, const CompressionOptions &options = CompressionOptions());
     bool initializeWriterFilters();
     bool initializeNewFileCompressionOptions(const CompressionOptions &options);
-    void finish(const bool isSuccessful);
+    /**
+     * Saves the new archive, or drops it if the operation was not successful.
+     * @return Whether the archive has been saved.
+     */
+    bool finish(const bool isSuccessful);
 
 private:
     /**
@@ -48,7 +55,7 @@ private:
      *
      * @return bool indicating whether the operation was successful.
      */
-    bool processOldEntries(uint &entriesCounter, OperationMode mode, uint totalCount);
+    bool processOldEntries(uint &entriesCounter, OperationMode mode);
 
     /**
      * Writes entry being read into memory.
@@ -64,7 +71,21 @@ private:
      */
     bool writeFile(const QString &relativeName, const QString &destination);
 
+    /**
+     * Progress is counted in bytes, of the new files and then of the old archive.
+     */
+    void startProgress(qint64 newFilesSize);
+    void updateProgress(qint64 readFromOldArchive);
+
+    static la_ssize_t writeGzip(struct archive *writer, void *plugin, const void *data, size_t size);
+
     QSaveFile m_tempFile;
+    // Declared before the archive writer, whose destruction may still write to it.
+    std::unique_ptr<ParallelGzipWriter> m_gzipWriter;
+    // 0 when the archive is not compressed with gzip.
+    int m_gzipLevel = 0;
+    qint64 m_writtenSize = 0;
+    qint64 m_totalSize = 0;
     ArchiveWrite m_archiveWriter;
 
     // New added files by addFiles methods. It's assigned to m_filesPaths

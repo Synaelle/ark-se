@@ -19,7 +19,18 @@
 #include <QMimeDatabase>
 #include <QThread>
 
+#include <cerrno>
+
 #include <archive_entry.h>
+
+// Large enough for the reads and writes to cost nothing next to the decompression, in bytes.
+static constexpr int BUFFER_BYTES = 256 * 1024;
+
+// A warning, such as a name that could not be converted, still comes with an entry.
+static bool isEntry(int result)
+{
+    return result == ARCHIVE_OK || result == ARCHIVE_WARN;
+}
 
 LibarchivePlugin::LibarchivePlugin(QObject *parent, const QVariantList &args)
     : ReadWriteArchiveInterface(parent, args)
@@ -82,7 +93,7 @@ bool LibarchivePlugin::list()
     int result = ARCHIVE_RETRY;
 
     bool firstEntry = true;
-    while (!QThread::currentThread()->isInterruptionRequested() && (result = archive_read_next_header(m_archiveReader.data(), &aentry)) == ARCHIVE_OK) {
+    while (!QThread::currentThread()->isInterruptionRequested() && isEntry(result = archive_read_next_header(m_archiveReader.data(), &aentry))) {
         if (firstEntry) {
             qCDebug(ARK_LOG) << "Detected format for first entry:" << archive_format_name(m_archiveReader.data());
             firstEntry = false;
@@ -105,7 +116,7 @@ bool LibarchivePlugin::list()
 
         m_extractedFilesSize += (qlonglong)archive_entry_size(aentry);
 
-        Q_EMIT progress(float(archive_filter_bytes(m_archiveReader.data(), -1)) / float(compressedArchiveSize));
+        emitProgress(double(archive_filter_bytes(m_archiveReader.data(), -1)) / double(compressedArchiveSize));
 
         m_cachedArchiveEntryCount++;
 
@@ -174,7 +185,17 @@ const QString LibarchivePlugin::uncompressedFileName() const
     return uncompressedName + QLatin1String(".uncompressed");
 }
 
-void LibarchivePlugin::copyDataBlock(const QString &filename, archive *source, archive *dest, ExtractionProgress progressMode)
+void LibarchivePlugin::emitProgress(double value)
+{
+    // each signal crosses to another thread, so drop those nobody could see
+    const int permille = static_cast<int>(1000 * value);
+    if (permille != m_lastPermille) {
+        m_lastPermille = permille;
+        Q_EMIT progress(value);
+    }
+}
+
+bool LibarchivePlugin::copyDataBlock(const QString &filename, archive *source, archive *dest, ExtractionProgress progressMode)
 {
     while (!QThread::currentThread()->isInterruptionRequested()) {
         const void *buff;
@@ -182,29 +203,30 @@ void LibarchivePlugin::copyDataBlock(const QString &filename, archive *source, a
         la_int64_t offset;
         int returnCode = archive_read_data_block(source, &buff, &size, &offset);
         if (returnCode == ARCHIVE_EOF) {
-            return;
+            return true;
         }
         if (returnCode < ARCHIVE_OK) {
             qCCritical(ARK_LOG) << "Error while extracting" << filename << ":" << archive_error_string(source) << "(error no =" << archive_errno(source) << ')';
-            return;
+            return false;
         }
         returnCode = archive_write_data_block(dest, buff, size, offset);
         if (returnCode < ARCHIVE_OK) {
             qCCritical(ARK_LOG) << "Error while writing" << filename << ":" << archive_error_string(dest) << "(error no =" << archive_errno(dest) << ')';
-            return;
+            return false;
         }
         switch (progressMode) {
         case ExtractionProgress::UncompressedBytes:
             m_currentExtractedFilesSize += size;
-            Q_EMIT progress(double(m_currentExtractedFilesSize) / double(m_extractionTotalSize));
+            emitProgress(double(m_currentExtractedFilesSize) / double(m_extractionTotalSize));
             break;
         case ExtractionProgress::CompressedBytes:
-            Q_EMIT progress(float(archive_filter_bytes(source, -1)) / float(m_compressedArchiveSize));
+            emitProgress(double(archive_filter_bytes(source, -1)) / double(m_compressedArchiveSize));
             break;
         case ExtractionProgress::None:
             break;
         }
     }
+    return true;
 }
 
 bool LibarchivePlugin::addFiles(const QList<Archive::Entry *> &files,
@@ -257,6 +279,12 @@ bool LibarchivePlugin::hasBatchExtractionProgress() const
     return true;
 }
 
+bool LibarchivePlugin::listingReadsAllData()
+{
+    // The last filter is the file itself, any other one has to be decompressed from the start.
+    return initializeReader() && archive_filter_count(m_archiveReader.data()) > 1;
+}
+
 bool LibarchivePlugin::doKill()
 {
     return false;
@@ -276,7 +304,7 @@ bool LibarchivePlugin::extractFiles(const QList<Archive::Entry *> &files, const 
     int totalEntriesCount = 0;
     const bool extractAll = files.isEmpty();
     if (extractAll) {
-        if (!m_cachedArchiveEntryCount) {
+        if (!m_cachedArchiveEntryCount && archive_filter_count(m_archiveReader.data()) == 1) {
             Q_EMIT progress(0);
             // TODO: once information progress has been implemented, send
             // feedback here that the archive is being read
@@ -284,6 +312,9 @@ bool LibarchivePlugin::extractFiles(const QList<Archive::Entry *> &files, const 
             m_emitNoEntries = true;
             list();
             m_emitNoEntries = false;
+            if (!initializeReader()) {
+                return false;
+            }
         }
         totalEntriesCount = m_cachedArchiveEntryCount;
     } else {
@@ -310,8 +341,12 @@ bool LibarchivePlugin::extractFiles(const QList<Archive::Entry *> &files, const 
     QString fileBeingRenamed;
     // To avoid traversing the entire archive when extracting a limited set of
     // entries, we maintain a list of remaining entries and stop when it's empty.
-    const QStringList fullPaths = entryFullPaths(files);
-    QStringList remainingFiles = entryFullPaths(files);
+    QHash<QString, int> remainingFiles;
+    remainingFiles.reserve(files.size());
+    for (int i = 0; i < files.size(); ++i) {
+        remainingFiles.insert(files.at(i)->fullPath(), i);
+    }
+    bool isDamaged = false;
 
     // Report progress as the fraction of the uncompressed size of the extracted entries that has been
     // written, if that size is known. Otherwise (e.g. single-file .xz, whose entry has no known size),
@@ -337,7 +372,8 @@ bool LibarchivePlugin::extractFiles(const QList<Archive::Entry *> &files, const 
     }
 
     // Iterate through all entries in archive.
-    while (!QThread::currentThread()->isInterruptionRequested() && (archive_read_next_header(m_archiveReader.data(), &entry) == ARCHIVE_OK)) {
+    int result = ARCHIVE_OK;
+    while (!QThread::currentThread()->isInterruptionRequested() && isEntry(result = archive_read_next_header(m_archiveReader.data(), &entry))) {
         if (!extractAll && remainingFiles.isEmpty()) {
             break;
         }
@@ -396,11 +432,23 @@ bool LibarchivePlugin::extractFiles(const QList<Archive::Entry *> &files, const 
             entryName.chop(1);
         }
 
+        // An archive that was not loaded first has not been through the same check in Job::onEntry().
+        if (extractAll && !m_cachedArchiveEntryCount) {
+            const QString cleanName = QDir::cleanPath(entryName);
+            if (cleanName == QLatin1String("..") || cleanName.startsWith(QLatin1String("../"))) {
+                qCWarning(ARK_LOG) << "Possibly malicious archive. Detected entry that could lead to a directory traversal attack:" << entryName;
+                Q_EMIT error(i18n("Could not load the archive because it contains ill-formed entries and might be a malicious archive."),
+                             QString(),
+                             Kerfuffle::PossiblyMaliciousArchiveError);
+                return false;
+            }
+        }
+
         // Should the entry be extracted?
         if (extractAll || remainingFiles.contains(entryName) || entryName == fileBeingRenamed) {
             // Find the index of entry.
             if (entryName != fileBeingRenamed) {
-                index = fullPaths.indexOf(entryName);
+                index = remainingFiles.value(entryName, -1);
             }
             if (!extractAll && index == -1) {
                 // If entry is not found in files, skip entry.
@@ -539,7 +587,13 @@ bool LibarchivePlugin::extractFiles(const QList<Archive::Entry *> &files, const 
             const int returnCode = archive_write_header(writer.data(), entry);
             switch (returnCode) {
             case ARCHIVE_OK:
-                copyDataBlock(entryName, m_archiveReader.data(), writer.data(), progressMode);
+                if (!copyDataBlock(entryName, m_archiveReader.data(), writer.data(), progressMode)) {
+                    if (archive_errno(writer.data()) == ENOSPC) {
+                        Q_EMIT error(i18nc("@info", "Extraction failed because the disk is full."));
+                        return false;
+                    }
+                    isDamaged = true;
+                }
                 break;
 
             case ARCHIVE_FAILED:
@@ -575,15 +629,21 @@ bool LibarchivePlugin::extractFiles(const QList<Archive::Entry *> &files, const 
             // number of items extracted.
             if (!extractAll && m_cachedArchiveEntryCount && progressMode == ExtractionProgress::None) {
                 ++progressEntryCount;
-                Q_EMIT progress(float(progressEntryCount) / totalEntriesCount);
+                emitProgress(double(progressEntryCount) / totalEntriesCount);
             }
 
             extractedEntriesCount++;
-            remainingFiles.removeOne(entryName);
+            remainingFiles.remove(entryName);
         } else {
             // Archive entry not among selected files, skip it.
             archive_read_data_skip(m_archiveReader.data());
         }
+    }
+
+    if (isDamaged || (result != ARCHIVE_EOF && !isEntry(result))) {
+        qCCritical(ARK_LOG) << "Error while reading archive:" << result << QLatin1String(archive_error_string(m_archiveReader.data()));
+        Q_EMIT error(i18n("Extraction failed due to one or more corrupt files. Any extracted files may be damaged."));
+        return false;
     }
 
     // If nothing was extracted, the entries must have been all encrypted.
@@ -594,6 +654,8 @@ bool LibarchivePlugin::extractFiles(const QList<Archive::Entry *> &files, const 
     }
 
     qCDebug(ARK_LOG) << "Extracted" << extractedEntriesCount << "entries";
+    // Restores the times and permissions of the folders, by paths relative to the current directory.
+    archive_write_close(writer.data());
     slotRestoreWorkingDir();
     return archive_read_close(m_archiveReader.data()) == ARCHIVE_OK;
 }
@@ -623,7 +685,7 @@ bool LibarchivePlugin::initializeReader()
         }
     }
 
-    if (archive_read_open_filename(m_archiveReader.data(), QFile::encodeName(filename()).constData(), 10240) != ARCHIVE_OK) {
+    if (archive_read_open_filename(m_archiveReader.data(), QFile::encodeName(filename()).constData(), BUFFER_BYTES) != ARCHIVE_OK) {
         qCWarning(ARK_LOG) << "Could not open the archive:" << archive_error_string(m_archiveReader.data());
         Q_EMIT error(i18nc("@info", "Archive corrupted or insufficient permissions."));
         return false;
@@ -698,53 +760,38 @@ int LibarchivePlugin::extractionFlags() const
     return ARCHIVE_EXTRACT_TIME | ARCHIVE_EXTRACT_SECURE_NOABSOLUTEPATHS | ARCHIVE_EXTRACT_SECURE_NODOTDOT | ARCHIVE_EXTRACT_SECURE_SYMLINKS;
 }
 
-void LibarchivePlugin::copyData(const QString &filename, struct archive *dest, bool partialprogress)
+bool LibarchivePlugin::copyData(QFile &file, struct archive *dest, const std::function<void(qint64)> &onCopied)
 {
-    char buff[10240];
-    QFile file(filename);
+    QByteArray buffer(BUFFER_BYTES, Qt::Uninitialized);
 
-    if (!file.open(QIODevice::ReadOnly)) {
-        return;
-    }
-
-    auto readBytes = file.read(buff, sizeof(buff));
+    auto readBytes = file.read(buffer.data(), buffer.size());
     while (readBytes > 0 && !QThread::currentThread()->isInterruptionRequested()) {
-        archive_write_data(dest, buff, static_cast<size_t>(readBytes));
-        if (archive_errno(dest) != ARCHIVE_OK) {
-            qCCritical(ARK_LOG) << "Error while writing" << filename << ":" << archive_error_string(dest) << "(error no =" << archive_errno(dest) << ')';
-            return;
+        if (archive_write_data(dest, buffer.constData(), static_cast<size_t>(readBytes)) < 0) {
+            qCCritical(ARK_LOG) << "Error while writing" << file.fileName() << ":" << archive_error_string(dest) << "(error no =" << archive_errno(dest) << ')';
+            return false;
         }
-
-        if (partialprogress) {
-            m_currentExtractedFilesSize += readBytes;
-            Q_EMIT progress(float(m_currentExtractedFilesSize) / m_extractedFilesSize);
-        }
-
-        readBytes = file.read(buff, sizeof(buff));
+        onCopied(readBytes);
+        readBytes = file.read(buffer.data(), buffer.size());
     }
 
-    file.close();
+    return readBytes >= 0;
 }
 
-void LibarchivePlugin::copyData(const QString &filename, struct archive *source, struct archive *dest, bool partialprogress)
+bool LibarchivePlugin::copyData(const QString &filename, struct archive *source, struct archive *dest, const std::function<void(qint64)> &onCopied)
 {
-    char buff[10240];
+    QByteArray buffer(BUFFER_BYTES, Qt::Uninitialized);
 
-    auto readBytes = archive_read_data(source, buff, sizeof(buff));
+    auto readBytes = archive_read_data(source, buffer.data(), static_cast<size_t>(buffer.size()));
     while (readBytes > 0 && !QThread::currentThread()->isInterruptionRequested()) {
-        archive_write_data(dest, buff, static_cast<size_t>(readBytes));
-        if (archive_errno(dest) != ARCHIVE_OK) {
+        if (archive_write_data(dest, buffer.constData(), static_cast<size_t>(readBytes)) < 0) {
             qCCritical(ARK_LOG) << "Error while extracting" << filename << ":" << archive_error_string(dest) << "(error no =" << archive_errno(dest) << ')';
-            return;
+            return false;
         }
-
-        if (partialprogress) {
-            m_currentExtractedFilesSize += readBytes;
-            Q_EMIT progress(float(m_currentExtractedFilesSize) / m_extractedFilesSize);
-        }
-
-        readBytes = archive_read_data(source, buff, sizeof(buff));
+        onCopied(readBytes);
+        readBytes = archive_read_data(source, buffer.data(), static_cast<size_t>(buffer.size()));
     }
+
+    return readBytes >= 0;
 }
 
 void LibarchivePlugin::slotRestoreWorkingDir()

@@ -19,6 +19,7 @@ ecm_add_tests(
     metadatatest.cpp
     mimetypetest.cpp
     preservemetadatatest.cpp
+    roundtriptest.cpp
     LINK_LIBRARIES testhelper kerfuffle Qt::Test KF6::ConfigCore KF6::KIOCore
 )
 

@@ -16,12 +16,6 @@ if(LibZip_VERSION VERSION_GREATER_EQUAL "1.8.0")
     set(ZIP_CM_XZ_JSON_LINE "\"XZ\": \"XZ\",")
 endif()
 
-find_package(ZLIB REQUIRED)
-set_package_properties(ZLIB PROPERTIES
-                       URL "https://www.zlib.net/"
-                       DESCRIPTION "The Zlib compression library"
-                       PURPOSE "Required for integrity check in libzip plugin")
-
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/kerfuffle_libzip.json.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/kerfuffle_libzip.json)
@@ -37,7 +31,7 @@ else()
     target_compile_definitions(kerfuffle_libzip PRIVATE HAVE_CHRONO_CAST=0)
 endif()
 
-target_link_libraries(kerfuffle_libzip KF6::KIOCore LibZip::LibZip ZLIB::ZLIB)
+target_link_libraries(kerfuffle_libzip KF6::KIOCore LibZip::LibZip)
 
 set(INSTALLED_LIBZIP_PLUGINS "${INSTALLED_LIBZIP_PLUGINS}kerfuffle_libzip;")
 

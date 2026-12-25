@@ -28,6 +28,7 @@ target_sources(kerfuffle PRIVATE
     options.cpp
     qstringtokenizer.cpp
     metadatabackup.cpp
+    paralleldeflate.cpp
 
 
     archiveformat.h
@@ -56,6 +57,7 @@ target_sources(kerfuffle PRIVATE
     options.h
     qstringtokenizer.h
     metadatabackup.h
+    paralleldeflate.h
 )
 
 kconfig_add_kcfg_files(kerfuffle settings.kcfgc GENERATE_MOC)
@@ -98,6 +100,7 @@ PRIVATE
     KF6::KIOCore
     KF6::KIOWidgets
     KF6::KIOFileWidgets
+    ZLIB::ZLIB
 )
 
 if (NOT WIN32)

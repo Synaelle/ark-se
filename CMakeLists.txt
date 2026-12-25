@@ -87,6 +87,12 @@ set_package_properties(LibArchive PROPERTIES
                        DESCRIPTION "A library for dealing with a wide variety of archive file formats"
                        PURPOSE "Required for among others tar, tar.gz, tar.bz2 formats in Ark.")
 
+find_package(ZLIB REQUIRED)
+set_package_properties(ZLIB PROPERTIES
+                       URL "https://www.zlib.net/"
+                       DESCRIPTION "The Zlib compression library"
+                       PURPOSE "Required to compress zip and tar.gz archives on all processor cores")
+
 find_package(LibZip 1.3.0)
 set_package_properties(LibZip PROPERTIES
                        URL "https://nih.at/libzip/"

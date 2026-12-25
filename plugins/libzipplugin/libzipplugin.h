@@ -11,6 +11,10 @@
 
 #include <zip.h>
 
+#include <QSet>
+
+#include <atomic>
+
 using namespace Kerfuffle;
 
 class ZipSource;
@@ -42,10 +46,41 @@ public:
     QString multiVolumeName() const override;
 
 private:
-    bool extractEntry(zip_t *archive, const QString &entry, const QString &rootNode, const QString &destDir, bool preservePaths, bool removeRootNode);
-    bool writeEntry(zip_t *archive, const QString &entry, const Archive::Entry *destination, const CompressionOptions &options, bool isDir = false);
+    struct DeflatedFiles;
+    struct ExtractedFile;
+    enum class ReadResult {
+        Done,
+        WrongPassword,
+        Damaged,
+        WriteFailed,
+        Stopped,
+    };
+
+    /**
+     * Asks what to do with @p file if its destination is taken.
+     * @return false if the user cancelled. The destination is empty if the file is to be skipped.
+     */
+    bool resolveExistingFile(ExtractedFile &file, const QSet<QString> &plannedDestinations);
+
+    /**
+     * Reads the @p files on all processor cores, and asks for the password when one needs it.
+     */
+    bool extractInParallel(QList<ExtractedFile> files);
+    static ReadResult readFile(zip_t *archive,
+                               const ExtractedFile &file,
+                               QByteArray &buffer,
+                               std::atomic<qint64> &processedSize,
+                               const std::atomic<bool> &stop,
+                               QString &errorText);
+    void reportWriteError(zip_t *archive, const QString &reason = QString());
+    bool writeEntry(zip_t *archive,
+                    const QString &entry,
+                    const Archive::Entry *destination,
+                    const CompressionOptions &options,
+                    DeflatedFiles &deflatedFiles,
+                    bool isDir = false);
     bool emitEntryForIndex(zip_t *archive, qlonglong index);
-    void emitProgress(double percentage);
+    void emitProgress(double value);
     QString fromUnixSeparator(const QString &path);
     QString toUnixSeparator(const QString &path);
     void detectBackslashedZip(zip_t *archive);
@@ -57,6 +92,7 @@ private:
     bool m_skipAll;
     bool m_listAfterAdd;
     bool m_backslashedZip;
+    int m_lastPermille = -1;
     QString m_multiVolumeName;
     std::unique_ptr<ZipSource> m_zipSource;
 };

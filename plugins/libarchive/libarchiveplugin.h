@@ -13,6 +13,9 @@
 
 #include <archive.h>
 
+#include <functional>
+
+#include <QFile>
 #include <QScopedPointer>
 
 using namespace Kerfuffle;
@@ -39,6 +42,7 @@ public:
     bool addComment(const QString &comment) override;
     bool testArchive() override;
     bool hasBatchExtractionProgress() const override;
+    bool listingReadsAllData() override;
 
 protected:
     struct ArchiveReadCustomDeleter {
@@ -64,8 +68,14 @@ protected:
 
     bool initializeReader();
     void emitEntryFromArchiveEntry(struct archive_entry *entry, bool isRawFormat = false);
-    void copyData(const QString &filename, struct archive *dest, bool partialprogress = true);
-    void copyData(const QString &filename, struct archive *source, struct archive *dest, bool partialprogress = true);
+    void emitProgress(double value);
+
+    /**
+     * Copy the data of one entry. @p onCopied is given the size of each piece, in bytes.
+     * @return false if it could not be read or written.
+     */
+    bool copyData(QFile &file, struct archive *dest, const std::function<void(qint64)> &onCopied);
+    bool copyData(const QString &filename, struct archive *source, struct archive *dest, const std::function<void(qint64)> &onCopied);
 
     ArchiveRead m_archiveReader;
     ArchiveRead m_archiveReadDisk;
@@ -84,8 +94,9 @@ private:
         CompressedBytes,
     };
 
-    void copyDataBlock(const QString &filename, struct archive *source, struct archive *dest, ExtractionProgress progressMode);
+    bool copyDataBlock(const QString &filename, struct archive *source, struct archive *dest, ExtractionProgress progressMode);
 
+    int m_lastPermille = -1;
     int m_cachedArchiveEntryCount;
     qint64 m_compressedArchiveSize = 0;
     qulonglong m_extractionTotalSize = 0;

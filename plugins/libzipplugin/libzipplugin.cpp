@@ -8,6 +8,7 @@
 #include "libzipplugin.h"
 #include "../config.h"
 #include "ark_debug.h"
+#include "paralleldeflate.h"
 #include "queries.h"
 
 #include <KIO/Global>
@@ -20,12 +21,15 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QSet>
 #include <QThread>
+#include <QThreadPool>
 #include <qplatformdefs.h>
 
-#include <zlib.h>
-
+#include <algorithm>
+#include <atomic>
 #include <memory>
+#include <mutex>
 
 #if !HAVE_CHRONO_CAST
 #include <utime.h>
@@ -208,6 +212,119 @@ private:
     zip_uint64_t m_offset = 0;
 };
 
+/**
+ * The files being added with the Deflate method. They reach libzip already compressed,
+ * since libzip itself compresses one file at a time on a single core.
+ */
+struct LibzipPlugin::DeflatedFiles {
+    struct Source {
+        DeflatedFiles *files;
+        QString path;
+        qint64 size;
+        time_t mtime;
+        zip_int64_t zipIndex = -1;
+        qsizetype position = -1;
+        bool isRead = false;
+        zip_error_t error = {};
+    };
+
+    std::vector<std::unique_ptr<Source>> sources;
+    std::unique_ptr<ParallelFileDeflater> deflater;
+    std::function<void(qint64)> onProgress;
+
+    // Compresses in the order libzip writes the entries, which is that of their index.
+    void start(int level)
+    {
+        std::sort(sources.begin(), sources.end(), [](const auto &a, const auto &b) {
+            return a->zipIndex < b->zipIndex;
+        });
+        QList<ParallelFileDeflater::File> files;
+        for (const auto &source : sources) {
+            source->position = files.size();
+            files.append({source->path, source->size});
+        }
+        deflater = std::make_unique<ParallelFileDeflater>(files, level);
+    }
+
+    static zip_int64_t callbackFn(void *userdata, void *data, zip_uint64_t len, zip_source_cmd_t cmd)
+    {
+        auto source = static_cast<Source *>(userdata);
+        auto deflater = source->files->deflater.get();
+        switch (cmd) {
+        case ZIP_SOURCE_OPEN:
+            source->isRead = false;
+            deflater->open(source->position);
+            return 0;
+        case ZIP_SOURCE_READ: {
+            const qint64 readBytes = deflater->read(static_cast<char *>(data), static_cast<qint64>(len));
+            if (readBytes < 0) {
+                zip_error_set(&source->error, ZIP_ER_READ, 0);
+                return -1;
+            }
+            source->isRead = readBytes == 0;
+            source->files->onProgress(deflater->processedSize());
+            return readBytes;
+        }
+        case ZIP_SOURCE_CLOSE:
+        case ZIP_SOURCE_FREE:
+            return 0;
+        case ZIP_SOURCE_STAT: {
+            auto info = static_cast<zip_stat_t *>(data);
+            zip_stat_init(info);
+            info->comp_method = ZIP_CM_DEFLATE;
+            info->size = static_cast<zip_uint64_t>(source->size);
+            info->mtime = source->mtime;
+            info->valid = ZIP_STAT_COMP_METHOD | ZIP_STAT_SIZE | ZIP_STAT_MTIME;
+            // known once the whole stream has been read
+            if (source->isRead) {
+                info->crc = deflater->crc();
+                info->comp_size = static_cast<zip_uint64_t>(deflater->compressedSize());
+                info->valid |= ZIP_STAT_CRC | ZIP_STAT_COMP_SIZE;
+            }
+            return sizeof(zip_stat_t);
+        }
+        case ZIP_SOURCE_ERROR:
+            return zip_error_to_data(&source->error, data, len);
+        case ZIP_SOURCE_SUPPORTS:
+            return zip_source_make_command_bitmap(ZIP_SOURCE_OPEN, ZIP_SOURCE_READ, ZIP_SOURCE_CLOSE, ZIP_SOURCE_STAT, ZIP_SOURCE_ERROR, ZIP_SOURCE_FREE, -1);
+        default:
+            zip_error_set(&source->error, ZIP_ER_OPNOTSUPP, 0);
+            return -1;
+        }
+    }
+};
+
+/**
+ * An entry to extract, or to read to its end if it has no destination.
+ */
+struct LibzipPlugin::ExtractedFile {
+    zip_int64_t index;
+    QString name;
+    qulonglong size;
+    time_t mtime;
+    QString destination;
+};
+
+static void restoreMtime(const QString &path, time_t mtime)
+{
+    // Set the access time too, otherwise it's uninitialized.
+#if HAVE_CHRONO_CAST
+    std::error_code error_code;
+    const auto time = std::chrono::clock_cast<std::chrono::file_clock>(std::chrono::system_clock::from_time_t(mtime));
+    std::filesystem::last_write_time(QFileInfo(path).filesystemAbsoluteFilePath(), time, error_code);
+    if (error_code) {
+        qCWarning(ARK_LOG) << "Failed to restore mtime:" << path << error_code.message();
+    }
+#else
+    utimbuf times;
+    times.actime = mtime;
+    times.modtime = mtime;
+    if (utime(QFile::encodeName(path).constData(), &times) != 0) {
+        qCWarning(ARK_LOG) << "Failed to restore mtime:" << path;
+    }
+#endif
+}
+
 void LibzipPlugin::progressCallback(zip_t *, double progress, void *that)
 {
     static_cast<LibzipPlugin *>(that)->emitProgress(progress);
@@ -270,11 +387,9 @@ bool LibzipPlugin::list()
         }
 
         emitEntryForIndex(archive.get(), i);
-        if (m_listAfterAdd) {
-            // Start at 50%.
-            Q_EMIT progress(0.5 + (0.5 * float(i + 1) / nofEntries));
-        } else {
-            Q_EMIT progress(float(i + 1) / nofEntries);
+        // Listing takes no time next to the writing that came before it.
+        if (!m_listAfterAdd) {
+            emitProgress(double(i + 1) / nofEntries);
         }
     }
 
@@ -291,6 +406,9 @@ bool LibzipPlugin::addFiles(const QList<Archive::Entry *> &files,
     int errcode = 0;
     zip_error_t err;
 
+    // Declared before the archive, which still refers to the sources while it is closed or discarded.
+    DeflatedFiles deflatedFiles;
+
     // Open archive and don't write changes in unique_ptr destructor but instead call zip_close manually when needed.
     ark_unique_ptr<zip_t, zip_discard> archive{zip_open(QFile::encodeName(filename()).constData(), ZIP_CREATE, &errcode)};
     zip_error_init_with_code(&err, errcode);
@@ -302,6 +420,8 @@ bool LibzipPlugin::addFiles(const QList<Archive::Entry *> &files,
 
     detectBackslashedZip(archive.get());
 
+    const bool isNewArchive = zip_get_num_entries(archive.get(), 0) == 0;
+
     uint i = 0;
     for (const Archive::Entry *e : files) {
         if (QThread::currentThread()->isInterruptionRequested()) {
@@ -310,7 +430,7 @@ bool LibzipPlugin::addFiles(const QList<Archive::Entry *> &files,
 
         // If entry is a directory, traverse and add all its files and subfolders.
         if (QFileInfo(e->fullPath()).isDir()) {
-            if (!writeEntry(archive.get(), e->fullPath(), destination, options, true)) {
+            if (!writeEntry(archive.get(), e->fullPath(), destination, options, deflatedFiles, true)) {
                 return false;
             }
 
@@ -320,18 +440,18 @@ bool LibzipPlugin::addFiles(const QList<Archive::Entry *> &files,
                 const QString path = it.next();
 
                 if (QFileInfo(path).isDir()) {
-                    if (!writeEntry(archive.get(), path, destination, options, true)) {
+                    if (!writeEntry(archive.get(), path, destination, options, deflatedFiles, true)) {
                         return false;
                     }
                 } else {
-                    if (!writeEntry(archive.get(), path, destination, options)) {
+                    if (!writeEntry(archive.get(), path, destination, options, deflatedFiles)) {
                         return false;
                     }
                 }
                 i++;
             }
         } else {
-            if (!writeEntry(archive.get(), e->fullPath(), destination, options)) {
+            if (!writeEntry(archive.get(), e->fullPath(), destination, options, deflatedFiles)) {
                 return false;
             }
         }
@@ -339,21 +459,33 @@ bool LibzipPlugin::addFiles(const QList<Archive::Entry *> &files,
     }
     qCDebug(ARK_LOG) << "Writing " << i << "entries to disk...";
 
-    // Register the callback function to get progress feedback and cancelation.
-    zip_register_progress_callback_with_state(archive.get(), 0.001, progressCallback, nullptr, this);
+    qint64 deflatedSize = 0;
+    for (const auto &source : deflatedFiles.sources) {
+        deflatedSize += source->size;
+    }
+    deflatedFiles.start(options.isCompressionLevelSet() ? options.compressionLevel() : 6);
+
+    // libzip counts entries, so a large file would show no progress at all. Count bytes when
+    // every byte written goes through our sources, which is not so when old entries are copied.
+    const bool countBytes = isNewArchive && deflatedSize > 0;
+    deflatedFiles.onProgress = [this, countBytes, deflatedSize](qint64 processedSize) {
+        if (countBytes) {
+            emitProgress(double(processedSize) / double(deflatedSize));
+        }
+    };
+    if (!countBytes) {
+        zip_register_progress_callback_with_state(archive.get(), 0.001, progressCallback, nullptr, this);
+    }
 #if LIBZIP_CANCELATION
     zip_register_cancel_callback_with_state(archive.get(), cancelCallback, nullptr, this);
 #endif
 
-    // Write and close archive manually.
-    zip_close(archive.get());
-    // Release unique pointer as it set to NULL via zip_close.
-    archive.release();
-    if (errcode > 0) {
-        qCCritical(ARK_LOG) << "Failed to write archive";
-        Q_EMIT error(xi18n("Failed to write archive."));
+    if (zip_close(archive.get()) != 0) {
+        reportWriteError(archive.get(), deflatedFiles.deflater->error());
         return false;
     }
+    // zip_close() has freed the archive.
+    archive.release();
 
     if (QThread::currentThread()->isInterruptionRequested()) {
         return false;
@@ -367,13 +499,32 @@ bool LibzipPlugin::addFiles(const QList<Archive::Entry *> &files,
     return true;
 }
 
-void LibzipPlugin::emitProgress(double percentage)
+void LibzipPlugin::emitProgress(double value)
 {
-    // Go from 0 to 50%. The second half is the subsequent listing.
-    Q_EMIT progress(0.5 * percentage);
+    // each signal crosses to another thread, so drop those nobody could see
+    const int permille = static_cast<int>(1000 * value);
+    if (permille != m_lastPermille) {
+        m_lastPermille = permille;
+        Q_EMIT progress(value);
+    }
 }
 
-bool LibzipPlugin::writeEntry(zip_t *archive, const QString &file, const Archive::Entry *destination, const CompressionOptions &options, bool isDir)
+void LibzipPlugin::reportWriteError(zip_t *archive, const QString &reason)
+{
+    if (zip_error_code_zip(zip_get_error(archive)) == ZIP_ER_CANCELLED) {
+        return;
+    }
+    const QString details = reason.isEmpty() ? QString::fromUtf8(zip_strerror(archive)) : reason;
+    qCCritical(ARK_LOG) << "Failed to write archive:" << details;
+    Q_EMIT error(xi18n("Failed to write archive.") + QLatin1Char('\n') + details);
+}
+
+bool LibzipPlugin::writeEntry(zip_t *archive,
+                              const QString &file,
+                              const Archive::Entry *destination,
+                              const CompressionOptions &options,
+                              DeflatedFiles &deflatedFiles,
+                              bool isDir)
 {
     Q_ASSERT(archive);
 
@@ -392,8 +543,26 @@ bool LibzipPlugin::writeEntry(zip_t *archive, const QString &file, const Archive
             qCWarning(ARK_LOG) << "Failed to add dir " << file << ":" << zip_strerror(archive);
             return true;
         }
+        zip_file_set_mtime(archive, index, static_cast<time_t>(QFileInfo(file).lastModified().toSecsSinceEpoch()), 0);
     } else {
-        zip_source_t *src = zip_source_file(archive, QFile::encodeName(file).constData(), 0, -1);
+        const QFileInfo fileInfo(file);
+        const bool isDeflate = options.compressionMethod().isEmpty() || options.compressionMethod() == QLatin1String("Default")
+            || options.compressionMethod() == QLatin1String("Deflate");
+        DeflatedFiles::Source *deflatedSource = nullptr;
+        zip_source_t *src = nullptr;
+        if (isDeflate && fileInfo.isFile() && fileInfo.size() > 0) {
+            deflatedSource = deflatedFiles.sources
+                                 .emplace_back(std::make_unique<DeflatedFiles::Source>(DeflatedFiles::Source{
+                                     .files = &deflatedFiles,
+                                     .path = fileInfo.absoluteFilePath(),
+                                     .size = fileInfo.size(),
+                                     .mtime = static_cast<time_t>(fileInfo.lastModified().toSecsSinceEpoch()),
+                                 }))
+                                 .get();
+            src = zip_source_function(archive, DeflatedFiles::callbackFn, deflatedSource);
+        } else {
+            src = zip_source_file(archive, QFile::encodeName(file).constData(), 0, -1);
+        }
         Q_ASSERT(src);
 
         index = zip_file_add(archive, destFile.constData(), src, ZIP_FL_ENC_GUESS | ZIP_FL_OVERWRITE);
@@ -402,6 +571,9 @@ bool LibzipPlugin::writeEntry(zip_t *archive, const QString &file, const Archive
             qCCritical(ARK_LOG) << "Could not add entry" << file << ":" << zip_strerror(archive);
             Q_EMIT error(xi18n("Failed to add entry: %1", QString::fromUtf8(zip_strerror(archive))));
             return false;
+        }
+        if (deflatedSource) {
+            deflatedSource->zipIndex = index;
         }
     }
 
@@ -619,14 +791,12 @@ bool LibzipPlugin::deleteFiles(const QList<Archive::Entry *> &files)
     qCDebug(ARK_LOG) << "Deleted" << i << "entries";
 
     // Write and close archive manually.
-    zip_close(archive.get());
-    // Release unique pointer as it set to NULL via zip_close.
-    archive.release();
-    if (errcode > 0) {
-        qCCritical(ARK_LOG) << "Failed to write archive";
-        Q_EMIT error(xi18n("Failed to write archive."));
+    if (zip_close(archive.get()) != 0) {
+        reportWriteError(archive.get());
         return false;
     }
+    // zip_close() has freed the archive.
+    archive.release();
     return true;
 }
 
@@ -651,14 +821,12 @@ bool LibzipPlugin::addComment(const QString &comment)
     }
 
     // Write comment to archive.
-    zip_close(archive.get());
-    // Release unique pointer as it set to NULL via zip_close.
-    archive.release();
-    if (errcode > 0) {
-        qCCritical(ARK_LOG) << "Failed to write archive";
-        Q_EMIT error(xi18n("Failed to write archive."));
+    if (zip_close(archive.get()) != 0) {
+        reportWriteError(archive.get());
         return false;
     }
+    // zip_close() has freed the archive.
+    archive.release();
     return true;
 }
 
@@ -674,35 +842,20 @@ bool LibzipPlugin::testArchive()
 
     detectBackslashedZip(archive.get());
 
-    // Check CRC-32 for each archive entry.
-    const int nofEntries = zip_get_num_entries(archive.get(), 0);
-    for (int i = 0; i < nofEntries; i++) {
-        if (QThread::currentThread()->isInterruptionRequested()) {
-            return false;
-        }
-
-        // Get statistic for entry. Used to get entry size.
+    // libzip checks the CRC-32 of each entry that is read to its end.
+    QList<ExtractedFile> files;
+    const auto nofEntries = zip_get_num_entries(archive.get(), 0);
+    for (zip_int64_t i = 0; i < nofEntries; i++) {
         zip_stat_t statBuffer;
-        int stat_index = zip_stat_index(archive.get(), i, 0, &statBuffer);
-        auto name = toUnixSeparator(QString::fromUtf8(statBuffer.name));
-        if (stat_index != 0) {
-            qCCritical(ARK_LOG) << "Failed to read stat for" << name;
+        if (zip_stat_index(archive.get(), i, ZIP_FL_ENC_GUESS, &statBuffer) != 0) {
+            qCCritical(ARK_LOG) << "Failed to read stat for index" << i;
             return false;
         }
+        files.append({i, toUnixSeparator(QString::fromUtf8(statBuffer.name)), statBuffer.size, statBuffer.mtime, QString()});
+    }
 
-        ark_unique_ptr<zip_file, zip_fclose> zipFile{zip_fopen_index(archive.get(), i, 0)};
-        std::unique_ptr<uchar[]> buf(new uchar[statBuffer.size]);
-        const int len = zip_fread(zipFile.get(), buf.get(), statBuffer.size);
-        if (len == -1 || uint(len) != statBuffer.size) {
-            qCCritical(ARK_LOG) << "Failed to read data for" << name;
-            return false;
-        }
-        if (statBuffer.crc != crc32(0, &buf.get()[0], len)) {
-            qCCritical(ARK_LOG) << "CRC check failed for" << name;
-            return false;
-        }
-
-        Q_EMIT progress(float(i) / nofEntries);
+    if (!extractInParallel(files)) {
+        return false;
     }
 
     Q_EMIT testSuccess();
@@ -728,276 +881,313 @@ bool LibzipPlugin::extractFiles(const QList<Archive::Entry *> &files, const QStr
 
     detectBackslashedZip(archive.get());
 
-    // Set password if known.
-    if (!password().isEmpty()) {
-        qCDebug(ARK_LOG) << "Password already known. Setting...";
-        zip_set_default_password(archive.get(), password().toUtf8().constData());
+    // Add trailing slash to destination if not present.
+    QString destDir(destinationDirectory);
+    if (!destDir.endsWith(QDir::separator())) {
+        destDir.append(QDir::separator());
     }
 
-    // Get number of archive entries.
-    const qlonglong nofEntries = extractAll ? zip_get_num_entries(archive.get(), 0) : files.size();
-
-    // Extract entries.
     m_overwriteAll = false; // Whether to overwrite all files
     m_skipAll = false; // Whether to skip all files
-    if (extractAll) {
-        // We extract all entries.
-        for (qlonglong i = 0; i < nofEntries; i++) {
-            if (QThread::currentThread()->isInterruptionRequested()) {
-                break;
-            }
-            if (!extractEntry(archive.get(),
-                              toUnixSeparator(QString::fromUtf8(zip_get_name(archive.get(), i, ZIP_FL_ENC_GUESS))),
-                              QString(),
-                              destinationDirectory,
-                              options.preservePaths(),
-                              removeRootNode)) {
-                qCDebug(ARK_LOG) << "Extraction failed";
+
+    // Everything that may need the user is settled first, then the files are written in parallel.
+    QList<ExtractedFile> plannedFiles;
+    QList<ExtractedFile> folders;
+    QSet<QString> plannedDestinations;
+    QHash<QString, std::filesystem::file_time_type> parentMtimes;
+
+    const qlonglong nofEntries = extractAll ? zip_get_num_entries(archive.get(), 0) : files.size();
+    for (qlonglong i = 0; i < nofEntries; i++) {
+        if (QThread::currentThread()->isInterruptionRequested()) {
+            return false;
+        }
+
+        ExtractedFile file;
+        QString rootNode;
+        if (extractAll) {
+            file.index = i;
+            file.name = toUnixSeparator(QString::fromUtf8(zip_get_name(archive.get(), i, ZIP_FL_ENC_GUESS)));
+        } else {
+            file.name = files.at(i)->fullPath();
+            file.index = zip_name_locate(archive.get(), fromUnixSeparator(file.name).toUtf8().constData(), ZIP_FL_ENC_GUESS);
+            rootNode = files.at(i)->rootNode;
+        }
+        const bool isDirectory = file.name.endsWith(QDir::separator());
+
+        // Remove rootnode if supplied and set destination path.
+        if (options.preservePaths()) {
+            file.destination = destDir + (removeRootNode ? file.name.mid(rootNode.size()) : file.name);
+        } else if (isDirectory) {
+            qCDebug(ARK_LOG) << "Skipping directory:" << file.name;
+            continue;
+        } else {
+            file.destination = destDir + QFileInfo(file.name).fileName();
+        }
+
+        // Create parent directories for files. For directories create them.
+        const QString folder = QFileInfo(file.destination).path();
+        if (!parentMtimes.contains(folder)) {
+            if (!QDir().mkpath(folder)) {
+                qCDebug(ARK_LOG) << "Failed to create directory:" << folder;
+                Q_EMIT error(xi18n("Failed to create directory: %1", folder));
                 return false;
             }
-            Q_EMIT progress(float(i + 1) / nofEntries);
+            std::error_code error_code;
+            parentMtimes.insert(folder, std::filesystem::last_write_time(QFileInfo(folder).filesystemAbsoluteFilePath(), error_code));
         }
-    } else {
-        // We extract only the entries in files.
-        qulonglong i = 0;
-        for (const Archive::Entry *e : files) {
-            if (QThread::currentThread()->isInterruptionRequested()) {
-                break;
+
+        zip_stat_t statBuffer;
+        if (file.index == -1 || zip_stat_index(archive.get(), file.index, ZIP_FL_ENC_GUESS, &statBuffer) != 0) {
+            if (isDirectory && file.index == -1) {
+                qCWarning(ARK_LOG) << "Skipping folder without entry:" << file.name;
+                continue;
             }
-            if (!extractEntry(archive.get(), e->fullPath(), e->rootNode, destinationDirectory, options.preservePaths(), removeRootNode)) {
-                qCDebug(ARK_LOG) << "Extraction failed";
-                return false;
-            }
-            Q_EMIT progress(float(++i) / nofEntries);
+            qCCritical(ARK_LOG) << "Failed to read stat for entry" << file.name;
+            Q_EMIT error(xi18n("Failed to locate entry: %1", file.name));
+            return false;
         }
+        file.size = statBuffer.size;
+        file.mtime = statBuffer.mtime;
+
+        if (isDirectory) {
+            folders.append(file);
+            continue;
+        }
+
+        if (!resolveExistingFile(file, plannedDestinations)) {
+            return false;
+        }
+        if (file.destination.isEmpty()) {
+            continue;
+        }
+        if (plannedDestinations.contains(file.destination)) {
+            plannedFiles.removeIf([&file](const ExtractedFile &other) {
+                return other.destination == file.destination;
+            });
+        }
+        plannedDestinations.insert(file.destination);
+        plannedFiles.append(file);
+    }
+
+    if (!extractInParallel(plannedFiles)) {
+        return false;
+    }
+
+    // Writing the files has touched the folders. Top-level items don't restore the mtime of the destination.
+    parentMtimes.remove(QFileInfo(destDir).path());
+    for (auto it = parentMtimes.constBegin(); it != parentMtimes.constEnd(); ++it) {
+        std::error_code error_code;
+        std::filesystem::last_write_time(QFileInfo(it.key()).filesystemAbsoluteFilePath(), it.value(), error_code);
+        if (error_code) {
+            qCWarning(ARK_LOG) << "Failed to restore mtime of folder:" << it.key() << error_code.message();
+        }
+    }
+    for (const ExtractedFile &folder : std::as_const(folders)) {
+        restoreMtime(folder.destination, folder.mtime);
     }
 
     return true;
 }
 
-bool LibzipPlugin::extractEntry(zip_t *archive, const QString &entry, const QString &rootNode, const QString &destDir, bool preservePaths, bool removeRootNode)
+bool LibzipPlugin::resolveExistingFile(ExtractedFile &file, const QSet<QString> &plannedDestinations)
 {
-    const bool isDirectory = entry.endsWith(QDir::separator());
-
-    // Add trailing slash to destDir if not present.
-    QString destDirCorrected(destDir);
-    if (!destDir.endsWith(QDir::separator())) {
-        destDirCorrected.append(QDir::separator());
-    }
-
-    // Remove rootnode if supplied and set destination path.
-    QString destination;
-    if (preservePaths) {
-        if (!removeRootNode || rootNode.isEmpty()) {
-            destination = destDirCorrected + entry;
-        } else {
-            QString truncatedEntry = entry;
-            truncatedEntry.remove(0, rootNode.size());
-            destination = destDirCorrected + truncatedEntry;
-        }
-    } else {
-        if (isDirectory) {
-            qCDebug(ARK_LOG) << "Skipping directory:" << entry;
+    QString renamedEntry = file.name;
+    while (!m_overwriteAll && (plannedDestinations.contains(file.destination) || QFileInfo::exists(file.destination))) {
+        if (m_skipAll) {
+            file.destination.clear();
             return true;
         }
-        destination = destDirCorrected + QFileInfo(entry).fileName();
-    }
 
-    // Store parent mtime.
-    QString parentDir;
-    if (isDirectory) {
-        QDir pDir = QFileInfo(destination).dir();
-        pDir.cdUp();
-        parentDir = pDir.path();
-    } else {
-        parentDir = QFileInfo(destination).path();
-    }
-    // For top-level items, don't restore parent dir mtime.
-    const bool restoreParentMtime = (parentDir + QDir::separator() != destDirCorrected);
+        Kerfuffle::OverwriteQuery query(renamedEntry);
+        query.setArchiveFileName(filename());
+        query.setArchiveMimeType(mimetype().name());
+        query.setDestination(file.destination);
+        Q_EMIT userQuery(&query);
+        query.waitForResponse();
 
-    std::filesystem::file_time_type parent_mtime;
-    std::error_code error_code;
-    if (restoreParentMtime) {
-        parent_mtime = std::filesystem::last_write_time(QFileInfo(parentDir).filesystemAbsoluteFilePath(), error_code);
-        if (error_code) {
-            qCWarning(ARK_LOG) << "Failed to read parent modtime" << error_code.message();
-        }
-    }
-
-    // Create parent directories for files. For directories create them.
-    if (!QDir().mkpath(QFileInfo(destination).path())) {
-        qCDebug(ARK_LOG) << "Failed to create directory:" << QFileInfo(destination).path();
-        Q_EMIT error(xi18n("Failed to create directory: %1", QFileInfo(destination).path()));
-        return false;
-    }
-
-    // Get statistic for entry. Used to get entry size and mtime.
-    zip_stat_t statBuffer;
-    if (zip_stat(archive, fromUnixSeparator(entry).toUtf8().constData(), 0, &statBuffer) != 0) {
-        if (isDirectory && zip_error_code_zip(zip_get_error(archive)) == ZIP_ER_NOENT) {
-            qCWarning(ARK_LOG) << "Skipping folder without entry:" << entry;
+        if (query.responseCancelled()) {
+            Q_EMIT cancelled();
+            return false;
+        } else if (query.responseSkip()) {
+            file.destination.clear();
             return true;
-        }
-        qCCritical(ARK_LOG) << "Failed to read stat for entry" << entry;
-        return false;
-    }
-
-    if (!isDirectory) {
-        // Handle existing destination files.
-        QString renamedEntry = entry;
-        while (!m_overwriteAll && QFileInfo::exists(destination)) {
-            if (m_skipAll) {
-                return true;
-            } else {
-                Kerfuffle::OverwriteQuery query(renamedEntry);
-                query.setArchiveFileName(filename());
-                query.setArchiveMimeType(mimetype().name());
-                query.setDestination(destination);
-                Q_EMIT userQuery(&query);
-                query.waitForResponse();
-
-                if (query.responseCancelled()) {
-                    Q_EMIT cancelled();
-                    return false;
-                } else if (query.responseSkip()) {
-                    return true;
-                } else if (query.responseAutoSkip()) {
-                    m_skipAll = true;
-                    return true;
-                } else if (query.responseRename()) {
-                    const QString newName(query.newFilename());
-                    destination = QFileInfo(destination).path() + QDir::separator() + QFileInfo(newName).fileName();
-                    renamedEntry = QFileInfo(entry).path() + QDir::separator() + QFileInfo(newName).fileName();
-                } else if (query.responseOverwriteAll()) {
-                    m_overwriteAll = true;
-                    break;
-                } else if (query.responseOverwrite()) {
-                    break;
-                }
-            }
-        }
-
-        // Handle password-protected files.
-        ark_unique_ptr<zip_file, zip_fclose> zipFile{nullptr};
-        bool firstTry = true;
-        while (!zipFile) {
-            zipFile.reset(zip_fopen(archive, fromUnixSeparator(entry).toUtf8().constData(), 0));
-            if (zipFile) {
-                break;
-            } else if (zip_error_code_zip(zip_get_error(archive)) == ZIP_ER_NOPASSWD || zip_error_code_zip(zip_get_error(archive)) == ZIP_ER_WRONGPASSWD) {
-                Kerfuffle::PasswordNeededQuery query(filename(), !firstTry);
-                Q_EMIT userQuery(&query);
-                query.waitForResponse();
-
-                if (query.responseCancelled()) {
-                    Q_EMIT cancelled();
-                    return false;
-                }
-                setPassword(query.password());
-
-                if (zip_set_default_password(archive, password().toUtf8().constData())) {
-                    qCDebug(ARK_LOG) << "Failed to set password for:" << entry;
-                }
-                firstTry = false;
-            } else {
-                qCCritical(ARK_LOG) << "Failed to open file:" << zip_strerror(archive);
-                Q_EMIT error(xi18n("Failed to open '%1':<nl/>%2", entry, QString::fromUtf8(zip_strerror(archive))));
-                return false;
-            }
-        }
-
-        QFile file(destination);
-        if (!file.open(QIODevice::WriteOnly)) {
-            qCCritical(ARK_LOG) << "Failed to open file for writing";
-            Q_EMIT error(xi18n("Failed to open file for writing: %1", destination));
-            return false;
-        }
-
-        QDataStream out(&file);
-
-        // Write archive entry to file. We use a read/write buffer of 1000 chars.
-        qulonglong sum = 0;
-        char buf[1000];
-        while (sum != statBuffer.size) {
-            const auto readBytes = zip_fread(zipFile.get(), buf, 1000);
-            if (readBytes < 0) {
-                qCCritical(ARK_LOG) << "Failed to read data";
-                Q_EMIT error(xi18n("Failed to read data for entry: %1", entry));
-                return false;
-            }
-            if (out.writeRawData(buf, readBytes) != readBytes) {
-                qCCritical(ARK_LOG) << "Failed to write data";
-                Q_EMIT error(xi18n("Failed to write data for entry: %1", entry));
-                return false;
-            }
-
-            sum += readBytes;
-        }
-
-        const auto index = zip_name_locate(archive, fromUnixSeparator(entry).toUtf8().constData(), ZIP_FL_ENC_GUESS);
-        if (index == -1) {
-            qCCritical(ARK_LOG) << "Could not locate entry:" << entry;
-            Q_EMIT error(xi18n("Failed to locate entry: %1", entry));
-            return false;
-        }
-
-        zip_uint8_t opsys;
-        zip_uint32_t attributes;
-        if (zip_file_get_external_attributes(archive, index, ZIP_FL_UNCHANGED, &opsys, &attributes) == -1) {
-            qCCritical(ARK_LOG) << "Could not read external attributes for entry:" << entry;
-            Q_EMIT error(xi18n("Failed to read metadata for entry: %1", entry));
-            return false;
-        }
-
-        // Inspired by fuse-zip source code: fuse-zip/lib/fileNode.cpp
-        switch (opsys) {
-        case ZIP_OPSYS_UNIX:
-            if (attributes != 0) {
-                // Unix permissions are stored in the leftmost 16 bits of the external file attribute.
-                file.setPermissions(KIO::convertPermissions(attributes >> 16));
-            }
+        } else if (query.responseAutoSkip()) {
+            m_skipAll = true;
+            file.destination.clear();
+            return true;
+        } else if (query.responseRename()) {
+            const QString newName(query.newFilename());
+            file.destination = QFileInfo(file.destination).path() + QDir::separator() + QFileInfo(newName).fileName();
+            renamedEntry = QFileInfo(file.name).path() + QDir::separator() + QFileInfo(newName).fileName();
+        } else if (query.responseOverwriteAll()) {
+            m_overwriteAll = true;
+        } else if (query.responseOverwrite()) {
             break;
-        default: // TODO: non-UNIX.
-            break;
-        }
-
-        file.close();
-    }
-
-    // Set mtime for entry (also access time otherwise it's "uninitilized")
-#if HAVE_CHRONO_CAST
-    const auto time = std::chrono::clock_cast<std::chrono::file_clock>(std::chrono::system_clock::from_time_t(statBuffer.mtime));
-    std::filesystem::last_write_time(QFileInfo(destination).filesystemAbsoluteFilePath(), time, error_code);
-    if (error_code) {
-        qCWarning(ARK_LOG) << "Failed to restore mtime:" << destination << error_code.message();
-    }
-#else
-    utimbuf times;
-    times.actime = statBuffer.mtime;
-    times.modtime = statBuffer.mtime;
-    if (utime(destination.toUtf8().constData(), &times) != 0) {
-        qCWarning(ARK_LOG) << "Failed to restore mtime:" << destination;
-    }
-#endif
-
-    Q_ASSERT([&] {
-        const auto mtime = QDateTime::fromSecsSinceEpoch(statBuffer.mtime);
-        const auto actualMtime = QFileInfo(destination).fileTime(QFile::FileModificationTime);
-        if (mtime != actualMtime) {
-            qDebug() << "Target mtime:" << mtime << "Actual mtime:" << actualMtime;
-            return false;
-        }
-        return true;
-    }());
-
-    if (restoreParentMtime) {
-        // Restore mtime for parent dir.
-        std::filesystem::last_write_time(QFileInfo(parentDir).filesystemAbsoluteFilePath(), parent_mtime, error_code);
-        if (error_code) {
-            qCWarning(ARK_LOG) << "Failed to restore mtime for parent dir of:" << destination << error_code.message();
         }
     }
     return true;
+}
+
+bool LibzipPlugin::extractInParallel(QList<ExtractedFile> files)
+{
+    // Largest first, so that no core is left with a large file once the others are done.
+    std::stable_sort(files.begin(), files.end(), [](const ExtractedFile &a, const ExtractedFile &b) {
+        return a.size > b.size;
+    });
+
+    qint64 totalSize = 0;
+    for (const ExtractedFile &file : std::as_const(files)) {
+        totalSize += static_cast<qint64>(file.size);
+    }
+
+    std::atomic<qint64> processedSize = 0;
+    std::atomic<bool> stop = false;
+    QString firstError;
+    bool isPasswordRetry = false;
+
+    while (!files.isEmpty()) {
+        std::atomic<qsizetype> nextFile = 0;
+        std::mutex mutex;
+        QList<ExtractedFile> lockedFiles;
+
+        QThreadPool pool;
+        // each worker opens the archive again, which a few small files are not worth
+        const qint64 workers = qBound(1, 1 + files.size() / 64 + totalSize / (4 * 1024 * 1024), qint64(QThread::idealThreadCount()));
+        pool.setMaxThreadCount(static_cast<int>(workers));
+
+        for (qint64 i = 0; i < workers; ++i) {
+            pool.start([&, password = password().toUtf8()]() {
+                ZipSource source(filename());
+                auto archive = ZipSource::create(this, source, ZIP_RDONLY);
+                if (!archive) {
+                    stop = true;
+                    return;
+                }
+                if (!password.isEmpty()) {
+                    zip_set_default_password(archive.get(), password.constData());
+                }
+
+                QByteArray buffer(256 * 1024, Qt::Uninitialized);
+                for (auto index = nextFile++; index < files.size() && !stop; index = nextFile++) {
+                    const ExtractedFile &file = files.at(index);
+                    QString errorText;
+                    const ReadResult result = readFile(archive.get(), file, buffer, processedSize, stop, errorText);
+
+                    std::lock_guard lock(mutex);
+                    if (result == ReadResult::WrongPassword) {
+                        lockedFiles.append(file);
+                    } else if (result == ReadResult::Damaged || result == ReadResult::WriteFailed) {
+                        qCCritical(ARK_LOG) << errorText;
+                        if (firstError.isEmpty()) {
+                            firstError = errorText;
+                        }
+                        // the other files of a damaged archive may still be fine
+                        if (result == ReadResult::WriteFailed) {
+                            stop = true;
+                        }
+                    }
+                }
+            });
+        }
+
+        while (!pool.waitForDone(50)) {
+            if (QThread::currentThread()->isInterruptionRequested()) {
+                stop = true;
+            }
+            if (totalSize > 0) {
+                emitProgress(double(processedSize) / double(totalSize));
+            }
+        }
+
+        if (stop || lockedFiles.isEmpty()) {
+            break;
+        }
+
+        Kerfuffle::PasswordNeededQuery query(filename(), isPasswordRetry || !password().isEmpty());
+        Q_EMIT userQuery(&query);
+        query.waitForResponse();
+        if (query.responseCancelled()) {
+            Q_EMIT cancelled();
+            return false;
+        }
+        setPassword(query.password());
+        isPasswordRetry = true;
+        files = lockedFiles;
+    }
+
+    if (!firstError.isEmpty()) {
+        Q_EMIT error(firstError);
+        return false;
+    }
+    if (!stop) {
+        emitProgress(1.0);
+    }
+    return !stop;
+}
+
+LibzipPlugin::ReadResult LibzipPlugin::readFile(zip_t *archive,
+                                                const ExtractedFile &file,
+                                                QByteArray &buffer,
+                                                std::atomic<qint64> &processedSize,
+                                                const std::atomic<bool> &stop,
+                                                QString &errorText)
+{
+    ark_unique_ptr<zip_file, zip_fclose> zipFile{zip_fopen_index(archive, file.index, 0)};
+    if (!zipFile) {
+        const int code = zip_error_code_zip(zip_get_error(archive));
+        if (code == ZIP_ER_NOPASSWD || code == ZIP_ER_WRONGPASSWD) {
+            return ReadResult::WrongPassword;
+        }
+        errorText = xi18n("Failed to open '%1':<nl/>%2", file.name, QString::fromUtf8(zip_strerror(archive)));
+        return ReadResult::Damaged;
+    }
+
+    QFile output(file.destination);
+    const bool isWritten = !file.destination.isEmpty();
+    if (isWritten && !output.open(QIODevice::WriteOnly | QIODevice::Unbuffered)) {
+        errorText = xi18n("Failed to open file for writing: %1", file.destination);
+        return ReadResult::WriteFailed;
+    }
+
+    // Read up to the end and not only up to the expected size, since the CRC is checked there.
+    while (true) {
+        if (stop) {
+            return ReadResult::Stopped;
+        }
+        const auto readBytes = zip_fread(zipFile.get(), buffer.data(), static_cast<zip_uint64_t>(buffer.size()));
+        if (readBytes < 0) {
+            errorText = xi18n("Failed to read data for entry: %1", file.name);
+            return ReadResult::Damaged;
+        }
+        if (readBytes == 0) {
+            break;
+        }
+        if (isWritten && output.write(buffer.constData(), readBytes) != readBytes) {
+            errorText = xi18n("Failed to write data for entry: %1", file.name);
+            return ReadResult::WriteFailed;
+        }
+        processedSize += readBytes;
+    }
+
+    if (!isWritten) {
+        return ReadResult::Done;
+    }
+
+    zip_uint8_t opsys;
+    zip_uint32_t attributes;
+    if (zip_file_get_external_attributes(archive, static_cast<zip_uint64_t>(file.index), ZIP_FL_UNCHANGED, &opsys, &attributes) == -1) {
+        errorText = xi18n("Failed to read metadata for entry: %1", file.name);
+        return ReadResult::Damaged;
+    }
+    // Inspired by fuse-zip source code: fuse-zip/lib/fileNode.cpp
+    if (opsys == ZIP_OPSYS_UNIX && attributes != 0) {
+        // Unix permissions are stored in the leftmost 16 bits of the external file attribute.
+        output.setPermissions(KIO::convertPermissions(attributes >> 16));
+    }
+    output.close();
+
+    restoreMtime(file.destination, file.mtime);
+    return ReadResult::Done;
 }
 
 bool LibzipPlugin::moveFiles(const QList<Archive::Entry *> &files, Archive::Entry *destination, const CompressionOptions &options)
@@ -1007,7 +1197,7 @@ bool LibzipPlugin::moveFiles(const QList<Archive::Entry *> &files, Archive::Entr
     zip_error_t err;
 
     // Open archive.
-    ark_unique_ptr<zip_t, zip_close> archive{zip_open(QFile::encodeName(filename()).constData(), 0, &errcode)};
+    ark_unique_ptr<zip_t, zip_discard> archive{zip_open(QFile::encodeName(filename()).constData(), 0, &errcode)};
     zip_error_init_with_code(&err, errcode);
     if (archive.get() == nullptr) {
         qCCritical(ARK_LOG) << "Failed to open archive. Code:" << errcode;
@@ -1042,14 +1232,12 @@ bool LibzipPlugin::moveFiles(const QList<Archive::Entry *> &files, Archive::Entr
     }
 
     // Write and close archive manually.
-    zip_close(archive.get());
-    // Release unique pointer as it set to NULL via zip_close.
-    archive.release();
-    if (errcode > 0) {
-        qCCritical(ARK_LOG) << "Failed to write archive";
-        Q_EMIT error(xi18n("Failed to write archive."));
+    if (zip_close(archive.get()) != 0) {
+        reportWriteError(archive.get());
         return false;
     }
+    // zip_close() has freed the archive.
+    archive.release();
 
     qCDebug(ARK_LOG) << "Moved" << i << "entries";
 
@@ -1133,14 +1321,12 @@ bool LibzipPlugin::copyFiles(const QList<Archive::Entry *> &files, Archive::Entr
 #endif
 
     // Write and close archive manually before using list() function.
-    zip_close(archive.get());
-    // Release unique pointer as it set to NULL via zip_close.
-    archive.release();
-    if (errcode > 0) {
-        qCCritical(ARK_LOG) << "Failed to write archive";
-        Q_EMIT error(xi18n("Failed to write archive."));
+    if (zip_close(archive.get()) != 0) {
+        reportWriteError(archive.get());
         return false;
     }
+    // zip_close() has freed the archive.
+    archive.release();
 
     if (QThread::currentThread()->isInterruptionRequested()) {
         return false;
